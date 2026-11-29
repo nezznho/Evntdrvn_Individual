@@ -13,7 +13,13 @@ import * as stock from "./services/stockService.js";
 import { recordSale } from "./services/saleService.js";
 
 const DB = sequelize.config.database;
-const rootSequelize = new Sequelize("mysql", "root", "", { host: "localhost", dialect: "mysql", logging: false });
+// Account used only to create the database if it does not exist yet. DB_ADMIN_* if set, else the app's own account.
+const rootSequelize = new Sequelize("mysql",
+  process.env.DB_ADMIN_USER || process.env.DB_USER || "root",
+  process.env.DB_ADMIN_PASSWORD ?? process.env.DB_PASSWORD ?? "",
+  { host: process.env.DB_HOST || "localhost", port: Number(process.env.DB_PORT) || 3306, dialect: "mysql", logging: false });
+// Demo users/products (admin@pharma.com / admin123) are never created in production unless SEED_DEMO=true.
+const allowDemoSeed = process.env.NODE_ENV !== "production" || process.env.SEED_DEMO === "true";
 
 // Database-level guards: even raw SQL (phpMyAdmin, a buggy query) cannot hard-delete records or rewrite the ledger.
 const TRIGGERS = [
@@ -73,6 +79,9 @@ async function migrateLegacyData() {
   }
 }
 
+// Demo lots that should show up as "expiring soon" are dated relative to today, so the seed never goes stale.
+const inDays = n => new Date(Date.now() + n * 86400000).toLocaleDateString("en-CA");
+
 async function seed() {
   if (await User.count({ paranoid: false }) === 0) await User.bulkCreate([
     { name: "Alex Morgan", email: "admin@pharma.com", password: "admin123", role: "admin" },
@@ -83,14 +92,14 @@ async function seed() {
   const admin = (await User.findOne({ where: { role: "admin" } })).get({ plain: true });
   const staff = (await User.findOne({ where: { role: "staff" } }) || await User.findOne()).get({ plain: true });
   const items = [
-    ["Amoxicillin 500mg", "Antibiotics", 12.50, [["AMX24051", "2026-12-15", 24, "Unilab"], ["AMX25012", "2027-09-30", 60, "Unilab"]]],
+    ["Amoxicillin 500mg", "Antibiotics", 12.50, [["AMX24051", inDays(40), 24, "Unilab"], ["AMX25012", "2027-09-30", 60, "Unilab"]]],
     ["Alaxan FR", "Pain Relief", 8.75, [["ALX2508B", "2027-05-31", 120, "Unilab"]]],
     ["Paracetamol 500mg", "Pain Relief", 4.25, [["PCM2503A", "2027-06-30", 148, "RiteMED"]]],
     ["Cetirizine 10mg", "Antihistamines", 7.80, [["CTZ2501C", "2027-01-20", 9, "Pascual Lab"]]],
-    ["Metformin 850mg", "Diabetes", 9.40, [["MTF2410X", "2026-11-28", 32, "Getz Pharma"]]],
+    ["Metformin 850mg", "Diabetes", 9.40, [["MTF2410X", inDays(20), 32, "Getz Pharma"]]],
     ["Omeprazole 20mg", "Digestive Health", 11.20, [["OMP2504D", "2027-04-12", 7, "RiteMED"]]],
     ["Vitamin C 1000mg", "Supplements", 6.75, [["VTC2507E", "2027-08-05", 86, "Pascual Lab"]]],
-    ["Salbutamol Inhaler", "Respiratory", 18.90, [["SLB2411F", "2026-12-01", 18, "GSK"]]]
+    ["Salbutamol Inhaler", "Respiratory", 18.90, [["SLB2411F", inDays(25), 18, "GSK"]]]
   ];
   const ids = {};
   for (const [name, category, price, lots] of items) {
@@ -145,12 +154,14 @@ async function seedSales() {
 }
 
 try {
-  await rootSequelize.query(`CREATE DATABASE IF NOT EXISTS \`${DB}\``);
+  // The app account may not be allowed to create databases (normal on a server): then the DB must already exist.
+  await rootSequelize.query(`CREATE DATABASE IF NOT EXISTS \`${DB}\``).catch(err => console.warn(`  ↳ Could not create database (${err.message}); using the existing one.`));
   await sequelize.authenticate();
   await dropTriggers().catch(() => {}); // tables may not exist yet on a fresh database
   await sequelize.sync({ alter: true });
   await migrateLegacyData();
-  const fresh = await seed();
+  const fresh = allowDemoSeed ? await seed() : false;
+  if (!allowDemoSeed && await User.count({ paranoid: false }) === 0) console.log("  ↳ No users yet: import the existing database, or set SEED_DEMO=true once to create the demo accounts.");
   if (fresh || process.argv.includes("--seed-sales")) await seedSales();
   // Every product needs a code for the POS (Inventory barcode = POS medicine code).
   const coded = await stock.ensureBarcodes({ id: null, name: "System migration" });

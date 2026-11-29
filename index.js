@@ -39,12 +39,21 @@ const __dirname = dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3002;
+const isProduction = process.env.NODE_ENV === "production";
 
-import cors from "cors"; // (Make sure this import is at the top with your other imports)
-app.use(cors({
-  origin: true, // Allows requests from your other local ports/systems
-  credentials: true
-}));
+// Behind nginx (HTTPS), trust the proxy so req.ip and secure cookies work.
+if (process.env.TRUST_PROXY === "true") app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
+// CORS is off unless CORS_ORIGINS lists allowed browser origins (comma-separated). The web pages are
+// same-origin and the POS API is server-to-server, so neither needs it.
+import cors from "cors";
+const corsOrigins = String(process.env.CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean);
+if (corsOrigins.length) app.use(cors({ origin: corsOrigins, credentials: true }));
+
+if (isProduction && String(process.env.SESSION_SECRET || "").length < 32) {
+  throw new Error("SESSION_SECRET (at least 32 characters) must be set in .env when NODE_ENV=production.");
+}
 
 // POS device API (API key, no session/cookies). Mounted before the session and body parsers on purpose.
 app.use("/api/pos/v1", posApi);
@@ -54,9 +63,16 @@ app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(process.cwd(), "public")));
 
 app.use(session({
-  secret: process.env.SESSION_SECRET || "xianfire-secret-key",
+  name: "pharmacare.sid",
+  secret: process.env.SESSION_SECRET || "xianfire-secret-key", // dev only; production requires SESSION_SECRET (checked above)
   resave: false,
-  saveUninitialized: false
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.COOKIE_SECURE === "true", // set true when the site is served over HTTPS
+    maxAge: 8 * 60 * 60 * 1000                    // signed in for 8 hours
+  }
 }));
 app.use(flash());
 
@@ -125,10 +141,13 @@ app.use((err, req, res, next) => {
 export default app;
 
 if (!process.env.ELECTRON) {
+  // HOST=127.0.0.1 on the server (only nginx reaches the app); unset = all interfaces (local network use).
+  const HOST = process.env.HOST || undefined;
   const startServer = (port) => {
-    const server = app.listen(port, () => console.log(`🔥 Pharma running at http://localhost:${port}`));
+    const server = app.listen(port, HOST, () => console.log(`🔥 Pharma running at http://${HOST || "localhost"}:${port}`));
     server.on("error", (error) => {
-      if (error.code === "EADDRINUSE") {
+      // In production a busy port is an error: moving to another port would break nginx and the POS link.
+      if (error.code === "EADDRINUSE" && !isProduction) {
         const fallbackPort = port + 1;
         console.warn(`⚠️ Port ${port} is busy. Trying port ${fallbackPort}...`);
         startServer(fallbackPort);

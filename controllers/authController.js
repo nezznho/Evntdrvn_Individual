@@ -31,11 +31,33 @@ export const registerPage = (req, res) => res.render("register", { title: "Regis
 export const forgotPasswordPage = (req, res) => res.render("forgotpassword", { title: "Forgot Password", layout: false });
 export const dashboardPage = (req, res) => res.redirect("/dashboard");
 
+// Slows down password guessing: 10 failed logins per IP + email in 15 minutes, then a 15-minute pause.
+const LOGIN_LIMIT = 10, LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const failedLogins = new Map();
+const loginKey = (req, email) => `${req.ip}|${String(email || "").trim().toLowerCase()}`;
+const tooManyLogins = key => {
+  const entry = failedLogins.get(key);
+  if (entry && Date.now() - entry.since > LOGIN_WINDOW_MS) { failedLogins.delete(key); return false; }
+  return !!entry && entry.count >= LOGIN_LIMIT;
+};
+const recordFailedLogin = key => {
+  const entry = failedLogins.get(key) || { count: 0, since: Date.now() };
+  entry.count++; failedLogins.set(key, entry);
+  if (failedLogins.size > 5000) failedLogins.delete(failedLogins.keys().next().value);
+};
+
 export const loginUser = async (req, res) => {
   const { email, password } = req.body;
+  const key = loginKey(req, email);
+  if (tooManyLogins(key)) return res.status(429).render("login", { title: "Login", layout: false, error: "Too many failed sign-in attempts. Try again in 15 minutes." });
   // paranoid: false so a deactivated account gets a clear message instead of "invalid password".
   const user = await User.findOne({ where: { email: String(email || "").trim() }, paranoid: false });
-  if (!user || !(await user.checkPassword(password))) return res.render("login", { title: "Login", layout: false, error: "Invalid email or password." });
+  const valid = user ? await user.checkPassword(password) : false;
+  if (!valid) {
+    recordFailedLogin(key);
+    return res.render("login", { title: "Login", layout: false, error: "Invalid email or password." });
+  }
+  failedLogins.delete(key);
   if (user.deletedAt) return res.render("login", { title: "Login", layout: false, error: "This account has been deactivated. Please contact the administrator." });
   req.session.user = { id: user.id, name: user.name, email: user.email, role: user.role };
   res.redirect("/dashboard");
